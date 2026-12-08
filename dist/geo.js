@@ -3,10 +3,28 @@
 // (ip-api.com / ipapi.co / ipwho.is). HTTP/HTTPS proxies use undici's
 // ProxyAgent; SOCKS5 uses socks-proxy-agent (the only well-supported
 // fetch-compatible SOCKS5 dispatcher in Node land).
-import { ProxyAgent, fetch as undiciFetch } from "undici";
+import { Pool, ProxyAgent, fetch as undiciFetch } from "undici";
 import { SocksProxyAgent } from "socks-proxy-agent";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { connectProxyTls } from "./proxyTls.js";
+/**
+ * undici through an https proxy: the connection to the proxy is ours (connectProxyTls: the
+ * same check as the TLS probe, no SNI for an IP), the sites behind it go through undici's own
+ * TLS with the public roots. undici's `proxyTls` would send the proxy's IP as SNI.
+ */
+export function tlsProxyAgent(p, timeoutMs = 8000) {
+    return new ProxyAgent({
+        uri: proxyUrl(p, "https"),
+        clientFactory: (origin, opts) => new Pool(origin, {
+            ...opts,
+            connect: (_o, cb) => {
+                connectProxyTls(p.host, p.port, timeoutMs, { stickyPath: p.tlsStickyPath })
+                    .then(({ socket }) => cb(null, socket), (e) => cb(e, null));
+            },
+        }),
+    });
+}
 const URLS = {
     "ip-api.com": "http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,isp,timezone,lat,lon",
     "ipapi.co": "https://ipapi.co/json/",
@@ -66,8 +84,8 @@ async function fetchJson(url, proxy, timeoutMs) {
                 req.end();
             });
         }
-        // HTTP / HTTPS proxy via undici dispatcher.
-        const dispatcher = new ProxyAgent(proxyUrl(proxy, proxy.scheme));
+        // HTTP / HTTPS proxy via undici dispatcher; https checked as its TLS probe is.
+        const dispatcher = proxy.scheme === "https" ? tlsProxyAgent(proxy, timeoutMs) : new ProxyAgent(proxyUrl(proxy, proxy.scheme));
         const r = await undiciFetch(url, { signal: ctl.signal, dispatcher });
         if (!r.ok)
             throw new Error(`geo HTTP ${r.status}`);

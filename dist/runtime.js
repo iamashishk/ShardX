@@ -1,17 +1,20 @@
-// Runtime cache: download ShardX engine + Widevine CDM + fingerprint
-// library from the ProxyShard CDN, extract into a per-user cache dir,
-// place Widevine inside the engine bundle, remember etags so subsequent
-// runs are zero-network. Mirrors src-tauri/src/runtime.rs in the launcher.
-import { closeSync, createWriteStream, appendFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, chmodSync, copyFileSync, lstatSync } from "node:fs";
-import os from "node:os";
-import { homedir, platform as osPlatform, arch as osArch } from "node:os";
-import { join, dirname, resolve } from "node:path";
+// Runtime cache: download ShardX engine + fingerprint library from the
+// ProxyShard CDN, extract into a per-user cache dir, remember etags so
+// subsequent runs are zero-network. Mirrors src-tauri/src/runtime.rs in the
+// launcher. The Widevine CDM comes from Google at launch (widevine.ts).
+import { appendFileSync, closeSync, createWriteStream, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync, chmodSync, copyFileSync, lstatSync } from "node:fs";
+import * as nodeFs from "node:fs";
+import { homedir, hostname, platform as osPlatform, arch as osArch } from "node:os";
+import { join, dirname, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import AdmZip from "adm-zip";
 export const PUB_BASE = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev";
-export const CHROMIUM_VERSION = "149.0.7827.103";
+export const CHROMIUM_VERSION = "158.0.8127.88";
+/** This SDK's own version, compared against the manifest's `min_sdk_version`. */
+export const SDK_VERSION = "2.1.8";
 // Version manifest (GitHub raw) — one tiny GET yields every archive's current
 // etag, so we never poll R2/S3 (no per-archive HEAD). Changed archives are then
 // pulled from PUB_BASE.
@@ -30,27 +33,19 @@ export function hostSpec() {
     if (plat === "darwin" && arch === "arm64") {
         return {
             browser: { key: "ShardX-Mac-arm64.zip", label: "ShardX browser (macOS arm64)" },
-            widevine: { key: "ShardX-Widevine-Mac-arm64.zip", label: "Widevine CDM" },
             binarySubpath: ["ShardX-Mac-arm64", "ShardX.app", "Contents", "MacOS", "ShardX"],
-            widevineSubpath: ["ShardX-Mac-arm64", "ShardX.app", "Contents", "Frameworks",
-                "ShardX Framework.framework", "Versions", CHROMIUM_VERSION,
-                "Libraries", "WidevineCdm"],
         };
     }
     if (plat === "win32" && arch === "x64") {
         return {
             browser: { key: "ShardX-Windows.zip", label: "ShardX browser (Windows x64)" },
-            widevine: { key: "ShardX-Widevine-Win.zip", label: "Widevine CDM" },
             binarySubpath: ["ShardX-Windows", "chrome.exe"],
-            widevineSubpath: ["ShardX-Windows", "WidevineCdm"],
         };
     }
     if (plat === "linux" && arch === "x64") {
         return {
             browser: { key: "ShardX-Linux.zip", label: "ShardX browser (Linux x64)" },
-            widevine: { key: "ShardX-Widevine-Linux.zip", label: "Widevine CDM" },
             binarySubpath: ["ShardX-Linux", "chrome"],
-            widevineSubpath: ["ShardX-Linux", "WidevineCdm"],
         };
     }
     throw new Error(`Unsupported host: ${plat}/${arch}. ShardX ships mac-arm64, win-x64, linux-x64.`);
@@ -60,6 +55,9 @@ export const FINGERPRINTS_ARCHIVE = {
     label: "Fingerprint library",
 };
 const FINGERPRINTS_TOP_DIR = "shardx-fingerprints";
+/** Library ids dropped for another GPU: the Cedar capture (a PrimeOS tablet's bare driver
+ * string) became an RX 6800 on 20.11. A retired id loads its successor, and its file goes. */
+export const RETIRED_TEMPLATES = new Map([["linux-unknown-amdcedardr", "linux-navi21"]]);
 export class Runtime {
     root;
     spec;
@@ -76,6 +74,17 @@ export class Runtime {
      *  derived from the version number). Applied to profiles on launch. */
     _greaseBrand;
     _greaseVersion;
+    /** Chrome for Android build of the engine's major, for phone profiles. */
+    _androidVersion;
+    /** The build each desktop OS is shipped, keyed as navigator.platform names it ("macOS",
+     *  "Windows", "Linux"), when it is not the engine's own: 158 went out as .37 for macOS and
+     *  Windows and .36 for Linux. */
+    _desktopVersions;
+    /** TLS block from the manifest (signature_algorithms / cipher_suites).
+     *  Applied to profiles on launch so the JA4 hash keeps matching the Chrome
+     *  version the profile claims — 152 added the ML-DSA signature schemes, and
+     *  a profile still carrying the previous list is a mismatch. */
+    _tls;
     constructor(opts = {}) {
         this.root = opts.cacheDir ?? defaultCacheDir();
         mkdirSync(this.root, { recursive: true });
@@ -86,6 +95,10 @@ export class Runtime {
     get manifestPath() { return join(this.root, "manifest.json"); }
     get logPath() { return join(this.root, "install.log"); }
     get binaryPath() { return join(this.root, ...this.spec.binarySubpath); }
+    /** The Widevine CDM fetched from Google, copied into each profile at launch. */
+    get widevineCacheDir() { return join(this.root, "widevine-cdm"); }
+    /** proxy_tls_sticky.json: the floor of the irreversible switch of the proxy TLS check. */
+    get proxyTlsStickyPath() { return join(this.root, "proxy_tls_sticky.json"); }
     get fingerprintsDir() {
         const d = join(this.root, "fingerprints");
         mkdirSync(d, { recursive: true });
@@ -106,6 +119,19 @@ export class Runtime {
     get greaseBrand() { return this._greaseBrand; }
     /** GREASE version from the manifest (e.g. "24"); set on install(). */
     get greaseVersion() { return this._greaseVersion; }
+    /** Chrome for Android build phone profiles report; set on install(). */
+    get androidChromiumVersion() { return this._androidVersion; }
+    /** The build each desktop OS reports, keyed as navigator.platform names it; set on install(). */
+    get desktopChromiumVersions() { return this._desktopVersions; }
+    /** The build a profile of this platform reports instead of `chromiumVersion`, if any. */
+    claimedChromiumVersion(platform, mobile) {
+        if (mobile)
+            return this._androidVersion;
+        const v = this._desktopVersions?.[platform];
+        return typeof v === "string" && v ? v : undefined;
+    }
+    /** TLS overrides from the manifest; set on install(). */
+    get tls() { return this._tls; }
     /** Chromium version of the engine actually on disk (mac Framework
      *  `Versions/<ver>/`, win `<ver>.manifest`), or undefined on Linux. */
     installedEngineVersion() {
@@ -137,6 +163,41 @@ export class Runtime {
     effectiveInstalledVersion(local) {
         return local.installed_chromium_version ?? this.installedEngineVersion();
     }
+    /** Build stamp on disk: `<engine>/shardx-build` when the archive ships one,
+     *  else what was recorded at install time. */
+    installedEngineBuild(local) {
+        try {
+            const stamp = readFileSync(join(this.root, this.spec.binarySubpath[0], "shardx-build"), "utf8").trim();
+            if (stamp)
+                return stamp;
+        }
+        catch { /* archive predates the stamp */ }
+        return local.installed_engine_build || undefined;
+    }
+    /** Dotted-numeric compare; non-numeric parts count as 0. */
+    static versionLt(a, b) {
+        const parts = (v) => v.split(/[.\-+]/).map((p) => (/^\d+$/.test(p) ? Number(p) : 0));
+        const pa = parts(a), pb = parts(b);
+        for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+            const x = pa[i] ?? 0, y = pb[i] ?? 0;
+            if (x !== y)
+                return x < y;
+        }
+        return false;
+    }
+    /** Chromium version, `engine_build`, or the archive hash — any one of them
+     *  means the engine moved. An unknown local value is not a mismatch. */
+    engineOutdated(local, remote) {
+        if (remote.chromiumVersion !== undefined
+            && this.effectiveInstalledVersion(local) !== remote.chromiumVersion) {
+            return true;
+        }
+        const differs = (have, want) => !!have && !!want && have !== want;
+        if (differs(this.installedEngineBuild(local), remote.engineBuild))
+            return true;
+        return differs(local.browser_etag, remote.archives[this.spec.browser.key]);
+    }
+    // ---- manifest ----
     installLog(...args) {
         const file = this.logPath;
         mkdirSync(dirname(file), { recursive: true });
@@ -145,12 +206,11 @@ export class Runtime {
             new Date().toISOString(),
             `pid=${process.pid}`,
             `ppid=${process.ppid}`,
-            `host=${os.hostname()}`,
+            `host=${hostname()}`,
             ...args,
             "",
         ].join("\n") + "\n");
     }
-    // ---- manifest ----
     loadManifest() {
         try {
             return JSON.parse(readFileSync(this.manifestPath, "utf8"));
@@ -169,47 +229,142 @@ export class Runtime {
         }
     }
     saveManifest(m) {
-        writeFileSync(this.manifestPath, JSON.stringify(m, null, 2));
+        // Whole or not at all: other processes read it (adoptInstalled).
+        const tmp = `${this.manifestPath}.tmp`;
+        writeFileSync(tmp, JSON.stringify(m, null, 2));
+        renameSync(tmp, this.manifestPath);
     }
     // ---- install ----
-    async install(opts = {}, attempt = 1) {
+    async install(opts = {}) {
         const force = !!opts.force;
-        if (this._checkedInProcess && !force)
+        if (this._checkedInProcess && !force) {
+            this.adoptInstalled();
             return;
+        }
+        // One install at a time over this cache, across processes and the SDKs.
+        const lock = await InstallLock.acquire(this.root);
+        try {
+            // Another call of this process did it while this one waited.
+            if (this._checkedInProcess && !force) {
+                this.adoptInstalled();
+                return;
+            }
+            await this.installLocked(force, lock);
+        }
+        finally {
+            lock.release();
+        }
+    }
+    /** Another process may have swapped the engine since this one checked: the
+     *  version profiles claim follows the engine on disk, from its record. */
+    adoptInstalled() {
+        const local = this.loadManifest();
+        const v = local.installed_chromium_version;
+        if (!v || v === this._chromiumVersion)
+            return;
+        this._chromiumVersion = v;
+        this._greaseBrand = local.installed_grease_brand;
+        this._greaseVersion = local.installed_grease_version;
+        this._androidVersion = local.installed_android_chromium_version;
+        this._desktopVersions = local.installed_desktop_chromium_versions;
+        this._tls = local.installed_tls;
+    }
+    async installLocked(force, lock, attempt = 1) {
+        const top = this.spec.binarySubpath[0];
+        // A run that died between the two renames of an update left the engine
+        // as `.previous`: put back before anything asks whether it is installed.
+        recoverEngine(this.root, top);
+        sweepLeftovers(this.root, top, this.spec.browser.key, this.spec.binarySubpath);
         const local = this.loadManifest();
         const remote = await this.fetchManifest();
         if (Object.keys(remote).length <= 1) {
             if (attempt <= 3) {
-                return this.install(opts, attempt + 1);
+                return this.installLocked(force, lock, attempt + 1);
             }
-            else {
-                console.log("Unable to fetch manifest from remote.");
-                return;
-            }
+            console.log("Unable to fetch manifest from remote.");
+            return;
+        }
+        // An engine this SDK is too old to drive is not installed, but the one
+        // already on disk keeps running. Refusing outright stopped every run on an
+        // engine that worked yesterday, for an update nobody had asked for. With
+        // nothing installed, or a reinstall asked for, there is nothing to keep.
+        const tooOld = !!remote.minSdkVersion && Runtime.versionLt(SDK_VERSION, remote.minSdkVersion);
+        if (tooOld && (force || !this.installed)) {
+            throw new Error(`this engine build needs @proxyshard/shardx ${remote.minSdkVersion} or newer — `
+                + `you are on ${SDK_VERSION}; upgrade the SDK first`);
         }
         // Remember the engine version + grease so launch can normalise profiles.
-        this._chromiumVersion = remote.chromiumVersion ?? CHROMIUM_VERSION;
-        this._greaseBrand = remote.greaseBrand;
-        this._greaseVersion = remote.greaseVersion;
-        // Re-download the engine when its on-disk version differs from the
-        // manifest's chromium version — VERSION-based, not etag, so it fires for
-        // users who updated the SDK but whose stored etag already matched. Manifest
-        // unreachable (undefined) → don't force a re-download when installed.
-        let needBrowser = force || !this.installed;
-        if (!needBrowser && remote.chromiumVersion !== undefined) {
-            needBrowser = this.effectiveInstalledVersion(local) !== remote.chromiumVersion;
+        // Without the manifest, what is ALREADY installed — not the version this
+        // SDK was published with. Falling back to the constant made an offline
+        // run record 152 over an engine that is 156, and profiles then declared
+        // a version the engine does not have. Skipping an update, the manifest
+        // describes an engine that is not the one on disk, so it is not read.
+        const offered = tooOld ? undefined : remote;
+        this._chromiumVersion =
+            offered?.chromiumVersion ?? this.effectiveInstalledVersion(local) ?? CHROMIUM_VERSION;
+        this._greaseBrand = offered?.greaseBrand ?? local.installed_grease_brand;
+        this._greaseVersion = offered?.greaseVersion ?? local.installed_grease_version;
+        this._androidVersion = offered?.androidChromiumVersion ?? local.installed_android_chromium_version;
+        this._desktopVersions = offered?.desktopChromiumVersions ?? local.installed_desktop_chromium_versions;
+        this._tls = offered?.tls ?? local.installed_tls;
+        if (tooOld) {
+            console.warn(`[shardx] engine ${remote.chromiumVersion ?? "update"} needs @proxyshard/shardx `
+                + `${remote.minSdkVersion} or newer (this is ${SDK_VERSION}); staying on the installed `
+                + `engine ${this._chromiumVersion}. Upgrade the SDK to get it.`);
+            this._checkedInProcess = true;
+            return;
         }
+        // Unknown is never a mismatch, so adopt a stamp once or the first bump
+        // never lands.
+        if (this.installed && remote.engineBuild && !this.installedEngineBuild(local)) {
+            local.installed_engine_build = remote.engineBuild;
+        }
+        // Manifest unreachable → don't force a re-download.
+        const needBrowser = force || !this.installed || this.engineOutdated(local, remote);
+        let swapped = false;
         if (needBrowser) {
-            // Wipe the old engine tree first so a leftover `<old>.manifest` / stale
-            // libs can't linger beside the new ones (that pinned the detected version
-            // → endless re-download). binarySubpath[0] is the engine root dir.
-            this.installLog("REMOVING ENGINE", join(this.root, this.spec.binarySubpath[0]), `force=${opts.force}`, `attempt=${attempt}`, `binaryExists=${existsSync(this.binaryPath)}`, `needBrowser=${needBrowser}`, `installed=${this.installed}`, `localVersion=${this.effectiveInstalledVersion(local)}`, `remoteVersion=${remote.chromiumVersion}`, `manifestExists=${existsSync(this.manifestPath)}`, new Error("Engine removal").stack);
-            rmSync(join(this.root, this.spec.binarySubpath[0]), { recursive: true, force: true });
-            local.browser_etag = await this.downloadAndExtract(this.spec.browser, this.root);
+            // Nothing installed is touched until a complete new tree is unpacked
+            // beside it (see installEngine). The old tree still has to go whole — a
+            // leftover `<old>.manifest` or a stale lib beside the new ones pinned the
+            // detected version and the SDK re-downloaded for ever — but a download or
+            // an archive that fails must never be what removes it: that left the
+            // machine with no engine and nothing to fall back to.
+            this.installLog("REMOVING ENGINE", join(this.root, this.spec.binarySubpath[0]), `force=${force}`, `attempt=${attempt}`, `binaryExists=${existsSync(this.binaryPath)}`, `needBrowser=${needBrowser}`, `installed=${this.installed}`, `localVersion=${this.effectiveInstalledVersion(local)}`, `remoteVersion=${remote.chromiumVersion}`, `manifestExists=${existsSync(this.manifestPath)}`, new Error("Engine removal").stack);
+            try {
+                local.browser_etag = await this.installEngine(remote.archives[this.spec.browser.key], force, lock);
+                swapped = true;
+            }
+            catch (e) {
+                // With nothing installed, or a reinstall asked for, there is nothing to stay on.
+                if (force || !this.installed)
+                    throw e;
+                // The engine on disk works: stay on it, as for an update this SDK is too old for.
+                this._chromiumVersion = this.effectiveInstalledVersion(local) ?? CHROMIUM_VERSION;
+                this._greaseBrand = local.installed_grease_brand;
+                this._greaseVersion = local.installed_grease_version;
+                this._androidVersion = local.installed_android_chromium_version;
+                this._desktopVersions = local.installed_desktop_chromium_versions;
+                this._tls = local.installed_tls;
+                console.warn(`[shardx] the engine update was not installed: ${e.message}. Staying on the `
+                    + `installed engine ${this._chromiumVersion}; the update is tried again on the next run.`);
+            }
         }
-        if (this.spec.widevine && (needBrowser || !local.widevine_etag)) {
-            local.widevine_etag = await this.downloadAndExtract(this.spec.widevine, this.root);
-            this.placeWidevine();
+        if (swapped) {
+            if (remote.engineBuild)
+                local.installed_engine_build = remote.engineBuild;
+            // Saved at once: the engine on disk is the new one, whatever fails next.
+            local.installed_chromium_version = this._chromiumVersion;
+            if (remote.greaseBrand)
+                local.installed_grease_brand = remote.greaseBrand;
+            if (remote.greaseVersion)
+                local.installed_grease_version = remote.greaseVersion;
+            if (remote.androidChromiumVersion)
+                local.installed_android_chromium_version = remote.androidChromiumVersion;
+            if (remote.desktopChromiumVersions)
+                local.installed_desktop_chromium_versions = remote.desktopChromiumVersions;
+            if (remote.tls)
+                local.installed_tls = remote.tls;
+            this.saveManifest(local);
         }
         const remoteFp = remote.archives[FINGERPRINTS_ARCHIVE.key];
         const fpDirHasJson = readdirSync(this.fingerprintsDir).some((f) => f.endsWith(".json"));
@@ -218,9 +373,22 @@ export class Runtime {
             if (remoteFp !== undefined)
                 local.fingerprints_etag = remoteFp;
         }
-        // Authoritative: we just extracted exactly this version (old tree wiped
-        // first). Recording the known value beats re-reading it off disk.
+        // Authoritative: the tree was replaced whole with exactly this version.
+        // Recording the known value beats re-reading it off disk. What the
+        // manifest says describes the engine on disk only when that is current.
         local.installed_chromium_version = this._chromiumVersion;
+        if (!needBrowser || swapped) {
+            if (remote.greaseBrand)
+                local.installed_grease_brand = remote.greaseBrand;
+            if (remote.greaseVersion)
+                local.installed_grease_version = remote.greaseVersion;
+            if (remote.androidChromiumVersion)
+                local.installed_android_chromium_version = remote.androidChromiumVersion;
+            if (remote.desktopChromiumVersions)
+                local.installed_desktop_chromium_versions = remote.desktopChromiumVersions;
+            if (remote.tls)
+                local.installed_tls = remote.tls;
+        }
         this.saveManifest(local);
         // Linux/mac archives produced on Windows lose every Unix exec bit;
         // restore +x on every ELF/Mach-O file under the engine tree (not
@@ -242,18 +410,37 @@ export class Runtime {
                 return { archives: {} };
             const data = await r.json();
             const str = (v) => (typeof v === "string" ? v : undefined);
+            const desktopVersions = (v) => {
+                if (!v || typeof v !== "object" || Array.isArray(v))
+                    return undefined;
+                const out = Object.fromEntries(Object.entries(v).filter(([, b]) => typeof b === "string" && b));
+                return Object.keys(out).length ? out : undefined;
+            };
             return {
                 archives: (data && typeof data.archives === "object" && data.archives) || {},
                 chromiumVersion: str(data?.chromium_version),
+                // Written as a number or a string; both mean the same thing.
+                engineBuild: typeof data?.engine_build === "number"
+                    ? String(data.engine_build)
+                    : str(data?.engine_build),
+                minSdkVersion: str(data?.min_sdk_version),
                 greaseBrand: str(data?.grease_brand),
                 greaseVersion: str(data?.grease_version),
+                androidChromiumVersion: str(data?.android_chromium_version),
+                desktopChromiumVersions: desktopVersions(data?.desktop_chromium_versions),
+                tls: (data?.tls && typeof data.tls === "object" && !Array.isArray(data.tls))
+                    ? data.tls
+                    : undefined,
             };
         }
         catch {
             return { archives: {} };
         }
     }
-    async downloadAndExtract(arch, dest) {
+    /** Downloads `arch` beside `dest` and returns where it landed, with its etag.
+     *  `unpacks`: refused before a byte is written when the disk cannot also
+     *  hold it unpacked beside what is installed. */
+    async download(arch, dest, unpacks = false) {
         const url = `${PUB_BASE}/${arch.key}`;
         mkdirSync(dest, { recursive: true });
         const tmp = join(dest, `.${arch.key}.tmp`);
@@ -262,6 +449,15 @@ export class Runtime {
             throw new Error(`download ${arch.key}: HTTP ${r.status}`);
         const etag = r.headers.get("etag")?.replace(/^"|"$/g, "") ?? "";
         const total = Number(r.headers.get("content-length") ?? 0);
+        if (unpacks && total > 0) {
+            try {
+                assertRoom(dest, total * (1 + UNPACK_GUESS) + SPACE_MARGIN);
+            }
+            catch (e) {
+                await r.body.cancel().catch(() => { });
+                throw e;
+            }
+        }
         let received = 0;
         const reader = r.body.getReader();
         const out = createWriteStream(tmp);
@@ -282,6 +478,16 @@ export class Runtime {
             stream.on("data", () => this.progress(arch.label, received, total));
         }
         await pipeline(stream, out);
+        // A connection cut mid-body still leaves us with a 200 and a short file;
+        // the length the server promised is the only thing that says so.
+        if (total > 0 && received < total) {
+            rmQuiet(tmp);
+            throw new Error(`download ${arch.key}: got ${received} of ${total} bytes`);
+        }
+        return { tmp, etag };
+    }
+    /** Unpacks an archive `download` left behind, and removes it. */
+    extractArchive(tmp, dest) {
         // Extract.  IMPORTANT: on macOS/Linux shell out to the system
         // `unzip` instead of adm-zip — adm-zip writes symlinks as ordinary
         // text files (every `Versions/Current/...` link in a `.app`
@@ -295,21 +501,101 @@ export class Runtime {
             systemUnzip(tmp, dest);
         }
         rmSync(tmp, { force: true });
+    }
+    /** Brings the engine to the archive the manifest offers (`wanted`: its etag,
+     *  when known). A checked tree an earlier run staged is used as it is; else
+     *  the archive is downloaded and staged. Returns the etag that went in. */
+    async installEngine(wanted, force, lock) {
+        const top = this.spec.binarySubpath[0];
+        const { staging } = enginePaths(this.root, top);
+        const kept = readStaged(staging, top, this.spec.binarySubpath);
+        let etag;
+        if (kept && !force && (wanted === undefined || kept.etag === wanted)) {
+            etag = kept.etag;
+        }
+        else {
+            // An outdated tree goes before the download: its room counts.
+            rmSync(staging, { recursive: true, force: true });
+            const dl = await this.download(this.spec.browser, this.root, true);
+            this.stageEngine(dl.tmp, dl.etag);
+            etag = dl.etag;
+        }
+        this.swapStaged(lock);
         return etag;
     }
-    placeWidevine() {
-        if (!this.spec.widevine)
-            return;
-        const wrapper = this.spec.widevine.key.replace(/\.zip$/, "");
-        const src = join(this.root, wrapper, "WidevineCdm");
-        if (!existsSync(src))
-            return;
-        const dst = join(this.root, ...this.spec.widevineSubpath);
-        if (existsSync(dst))
-            rmSync(dst, { recursive: true, force: true });
-        mkdirSync(dirname(dst), { recursive: true });
-        renameSync(src, dst);
-        rmSync(join(this.root, wrapper), { recursive: true, force: true });
+    /** Unpacks the engine archive at `tmp` into the staging folder beside the
+     *  live engine and checks every file the archive lists. Nothing installed is
+     *  touched: the tree waits there, noted, until `swapStaged` moves it in. The
+     *  archive is removed either way. */
+    stageEngine(tmp, etag) {
+        const top = this.spec.binarySubpath[0];
+        const { staging } = enginePaths(this.root, top);
+        const key = this.spec.browser.key;
+        const entry = this.spec.binarySubpath.join("/");
+        // Zips produced on Windows store backslashes; compare on one spelling.
+        const norm = (p) => p.replace(/\\/g, "/").replace(/^\.\//, "");
+        try {
+            // The table of contents sits at the end of the file: exactly what a
+            // download cut short is missing.
+            let listing;
+            try {
+                listing = zipListing(tmp);
+            }
+            catch (e) {
+                throw new Error(`download ${key}: not a readable zip (${e.message}) — not touching the installed engine`);
+            }
+            const names = listing.names.map(norm);
+            if (!names.includes(entry)) {
+                throw new Error(`download ${key}: no ${entry} inside — not touching the installed engine`);
+            }
+            // A dirty staging dir would mix an old engine into the new one; one we
+            // cannot clear stops the install while the engine still works.
+            rmSync(staging, { recursive: true, force: true });
+            assertRoom(this.root, listing.unpacked + SPACE_MARGIN);
+            try {
+                this.extractArchive(tmp, staging);
+                const gone = names.find((n) => n.startsWith(`${top}/`) && !n.endsWith("/") && !lexists(join(staging, n)));
+                if (gone)
+                    throw new Error(`download ${key}: unpacked without ${gone} — an antivirus may have removed it`);
+                if (osPlatform() !== "win32")
+                    fixUnixExecBits(join(staging, top));
+                writeFileSync(join(staging, STAGED_NOTE), JSON.stringify({ etag, files: countFiles(join(staging, top)) }));
+            }
+            catch (e) {
+                rmQuiet(staging);
+                throw e;
+            }
+            // Whatever else the archive carries (`__MACOSX` and such) replaces its
+            // namesake in the cache root, as extracting over the root used to do.
+            for (const name of readdirSync(staging)) {
+                if (name === top || name === STAGED_NOTE)
+                    continue;
+                rmSync(join(this.root, name), { recursive: true, force: true });
+                renameSync(join(staging, name), join(this.root, name));
+            }
+        }
+        finally {
+            rmQuiet(tmp);
+        }
+    }
+    /** Swaps the staged tree in. Refused while processes run from the engine;
+     *  every refusal keeps the staged tree for the next run. */
+    swapStaged(lock) {
+        const top = this.spec.binarySubpath[0];
+        const { staging, target } = enginePaths(this.root, top);
+        if (!readStaged(staging, top, this.spec.binarySubpath)) {
+            rmQuiet(staging);
+            throw new Error("the unpacked engine update is no longer complete (an antivirus may have removed a file); it is downloaded again on the next run");
+        }
+        if (lock && !lock.held())
+            throw new Error("another process took the engine install over");
+        const busy = engineHooks.processesUnder(target);
+        if (busy > 0) {
+            throw new Error(`${busy} process${busy === 1 ? " is" : "es are"} still running from ${target}; the update is kept `
+                + "and goes in once the browsers started from it are closed");
+        }
+        swapEngineTree(this.root, top, join(staging, top));
+        rmQuiet(staging);
     }
     async installFingerprints() {
         const url = `${PUB_BASE}/${FINGERPRINTS_ARCHIVE.key}`;
@@ -353,8 +639,559 @@ export class Runtime {
             // existing libraries; user-added files (other names) are never iterated.
             copyFileSync(join(walk, name), dst);
         }
+        for (const old of RETIRED_TEMPLATES.keys())
+            rmSync(join(this.fingerprintsDir, `${old}.json`), { force: true });
         rmSync(staging, { recursive: true, force: true });
     }
+}
+// ---- engine swap (#122) ----
+// Shared with the Python and Rust SDKs, which use the same cache dir: in
+// `<cache>`, `.install.lock`, `.<top>.staging/` (+ `staged.json`),
+// `.<top>.previous` and the journal `.<top>.swapping` mean the same in all three.
+/** Room kept free beyond what the unpacked engine takes. */
+const SPACE_MARGIN = 256 * 1024 * 1024;
+/** Unpacked bytes per archive byte, guessed before the archive is in. */
+const UNPACK_GUESS = 3;
+/** A lock this old is taken whoever holds it (a pid the OS gave to another). */
+const LOCK_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const STAGED_NOTE = "staged.json";
+function enginePaths(root, top) {
+    return {
+        target: join(root, top),
+        previous: join(root, `.${top}.previous`),
+        journal: join(root, `.${top}.swapping`),
+        staging: join(root, `.${top}.staging`),
+    };
+}
+/** What the install asks the OS; tests swap in their own. */
+export const engineHooks = { freeBytes, processesUnder };
+const realFs = {
+    rename: (from, to) => renameSync(from, to),
+    rm: (path) => rmSync(path, { recursive: true, force: true }),
+    tries: 6,
+};
+/** `f` again while a file is held for now (an antivirus reading a new one);
+ *  any other error at once. */
+function retrySync(f, tries) {
+    let pause = 100;
+    for (let i = 1;; i++) {
+        try {
+            f();
+            return;
+        }
+        catch (e) {
+            const code = e.code;
+            const held = code === "EBUSY" || (osPlatform() === "win32" && (code === "EPERM" || code === "EACCES"));
+            if (i >= tries || !held)
+                throw e;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
+        pause = Math.min(pause * 2, 2000);
+    }
+}
+/** Files and links under `dir`, links not followed. */
+export function countFiles(dir) {
+    let entries;
+    try {
+        entries = readdirSync(dir, { withFileTypes: true });
+    }
+    catch {
+        return 0;
+    }
+    let n = 0;
+    for (const e of entries)
+        n += e.isDirectory() ? countFiles(join(dir, e.name)) : 1;
+    return n;
+}
+/** On disk before the rename it announces, whole or not at all. */
+function writeJournal(path, files) {
+    const tmp = `${path}.tmp`;
+    const fd = openSync(tmp, "w");
+    try {
+        writeSync(fd, JSON.stringify({ files }));
+        fsyncSync(fd);
+    }
+    finally {
+        closeSync(fd);
+    }
+    renameSync(tmp, path);
+}
+function readJournal(path) {
+    try {
+        const v = JSON.parse(readFileSync(path, "utf8"));
+        return typeof v?.files === "number" ? v.files : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Puts `<root>/.<top>.previous` back when a run died between the two renames
+ *  of an update (or could not undo the first) — only as its journal left it,
+ *  and only whole. Any other copy is a leftover and goes: one a cleanup left
+ *  half removed never stands in for a missing engine. True when put back. */
+export function recoverEngine(root, top, fs = realFs) {
+    const { target, previous, journal } = enginePaths(root, top);
+    if (existsSync(previous)) {
+        const moved = readJournal(journal);
+        if (!existsSync(target) && moved !== undefined && countFiles(previous) === moved) {
+            // Still held: kept, with its journal, for the next try.
+            try {
+                retrySync(() => fs.rename(previous, target), fs.tries ?? 1);
+            }
+            catch {
+                return false;
+            }
+            rmQuiet(journal);
+            return true;
+        }
+        try {
+            fs.rm(previous);
+        }
+        catch { /* the next install() tries again */ }
+    }
+    if (!existsSync(previous))
+        rmQuiet(journal);
+    return false;
+}
+/** Swaps the complete tree at `staged` in for `<root>/<top>`: live → previous,
+ *  staged → live, the first undone if the second fails. Any failure leaves the
+ *  engine that was there (or `.previous` with its journal, put back by the
+ *  next install()). */
+export function swapEngineTree(root, top, staged, fs = realFs) {
+    const { target, previous, journal } = enginePaths(root, top);
+    const again = (f) => retrySync(f, fs.tries ?? 1);
+    recoverEngine(root, top, fs);
+    if (existsSync(previous)) {
+        throw new Error(existsSync(target)
+            ? `a copy of an earlier engine at ${previous} could not be removed; delete it and try again`
+            : `the previous engine at ${previous} could not be put back yet; close the browsers started from it and try again`);
+    }
+    const hadLive = existsSync(target);
+    if (hadLive) {
+        writeJournal(journal, countFiles(target));
+        try {
+            again(() => fs.rename(target, previous));
+        }
+        catch (e) {
+            rmQuiet(journal);
+            throw new Error(`the engine at ${target} is in use and was not replaced (${e.message}); `
+                + "close the browsers started from it and try again");
+        }
+    }
+    try {
+        again(() => fs.rename(staged, target));
+    }
+    catch (e) {
+        if (hadLive) {
+            try {
+                again(() => fs.rename(previous, target));
+            }
+            catch {
+                // The journal stays: it is what puts the engine back.
+                throw new Error(`replacing the engine failed (${e.message}) and the previous one could not be `
+                    + `put back yet; it is kept at ${previous} and restored by the next install()`);
+            }
+            rmQuiet(journal);
+        }
+        throw e;
+    }
+    rmQuiet(journal);
+    // A tree Windows still holds is clutter: the next install() removes it.
+    try {
+        fs.rm(previous);
+    }
+    catch { /* clutter */ }
+}
+/** A tree an earlier run unpacked, checked and noted, still whole. */
+function readStaged(staging, top, binarySubpath) {
+    try {
+        const v = JSON.parse(readFileSync(join(staging, STAGED_NOTE), "utf8"));
+        if (typeof v?.etag !== "string" || typeof v?.files !== "number")
+            return undefined;
+        const tree = join(staging, top);
+        if (!existsSync(join(staging, ...binarySubpath)) || countFiles(tree) !== v.files)
+            return undefined;
+        return { etag: v.etag, files: v.files };
+    }
+    catch {
+        return undefined;
+    }
+}
+/** What an install that died left: an unfinished staging folder, a partial
+ *  download. A checked staged tree stays for the next swap. */
+function sweepLeftovers(root, top, key, binarySubpath) {
+    const { staging } = enginePaths(root, top);
+    if (existsSync(staging) && !readStaged(staging, top, binarySubpath))
+        rmQuiet(staging);
+    rmQuiet(join(root, `.${key}.tmp`));
+}
+/** Bytes the current user may still write on the disk holding `dir`. */
+export function freeBytes(dir) {
+    // Node 18.15 and later.
+    const statfs = nodeFs.statfsSync;
+    if (!statfs)
+        return undefined;
+    try {
+        const s = statfs(dir);
+        return s.bavail * s.bsize;
+    }
+    catch {
+        return undefined;
+    }
+}
+function assertRoom(dir, need) {
+    const free = engineHooks.freeBytes(dir);
+    if (free !== undefined && free < need) {
+        const mb = (n) => Math.ceil(n / (1 << 20));
+        throw new Error(`not enough free disk space for the engine update: it needs about ${mb(need)} MB and `
+            + `${mb(free)} MB is free in ${dir}; the engine you have was not touched`);
+    }
+}
+/** How many processes run from `dir`. On macOS and Linux a swap would pull
+ *  the files from under them; on Windows the files a running browser holds
+ *  open make the rename fail. */
+export function processesUnder(dir) {
+    // As given and as resolved: a process names the path it was started by.
+    let roots;
+    try {
+        roots = [...new Set([resolve(dir), realpathSync(dir)])].map((r) => r.replace(/[\\/]+$/, "") + sep);
+    }
+    catch {
+        return 0;
+    }
+    const under = (p) => roots.some((r) => p.startsWith(r));
+    if (osPlatform() === "linux") {
+        let pids;
+        try {
+            pids = readdirSync("/proc");
+        }
+        catch {
+            return 0;
+        }
+        let n = 0;
+        for (const pid of pids) {
+            if (!/^\d+$/.test(pid))
+                continue;
+            // A replaced binary reads "<path> (deleted)": still that folder.
+            try {
+                if (under(readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "")))
+                    n++;
+            }
+            catch { /* gone, or not ours */ }
+        }
+        return n;
+    }
+    if (osPlatform() === "darwin") {
+        const r = spawnSync("ps", ["-axwwo", "comm="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+        return (r.stdout ?? "").split("\n").filter((l) => under(l.trim())).length;
+    }
+    return 0;
+}
+/** One install at a time over a cache dir, across processes and the three
+ *  SDKs (same file, same rules). A holder that died is taken over. */
+export class InstallLock {
+    path;
+    token;
+    constructor(path, token) {
+        this.path = path;
+        this.token = token;
+    }
+    static async acquire(root, opts = {}) {
+        const path = join(root, ".install.lock");
+        const token = randomBytes(8).toString("hex");
+        let told = false;
+        for (;;) {
+            if (createLock(path, token))
+                return new InstallLock(path, token);
+            const seen = readLock(path);
+            if (seen === null)
+                continue; // released meanwhile
+            if (lockIsStale(path, seen)) {
+                stealLock(path, seen, token);
+                continue;
+            }
+            if (!told && seen.pid !== process.pid) {
+                console.warn(`[shardx] waiting for another process (pid ${seen.pid ?? "?"}) to finish installing the engine… `
+                    + `(if none is running, delete ${path})`);
+                told = true;
+            }
+            await new Promise((r) => setTimeout(r, (opts.pollMs ?? 500) + Math.random() * 100));
+        }
+    }
+    /** Still ours: nobody took it over as stale. */
+    held() { return readLock(this.path)?.token === this.token; }
+    release() {
+        if (this.held()) {
+            try {
+                unlinkSync(this.path);
+            }
+            catch { /* gone */ }
+        }
+    }
+}
+function createLock(path, token) {
+    let fd;
+    try {
+        fd = openSync(path, "wx");
+    }
+    catch (e) {
+        if (e.code === "EEXIST")
+            return false;
+        throw e;
+    }
+    try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, host: hostname().toLowerCase(), token, at: Date.now() }));
+        fsyncSync(fd);
+    }
+    finally {
+        closeSync(fd);
+    }
+    return true;
+}
+/** null when there is no lock; {} when it cannot be read as one. */
+function readLock(path) {
+    let text;
+    try {
+        text = readFileSync(path, "utf8");
+    }
+    catch {
+        return null;
+    }
+    try {
+        const v = JSON.parse(text);
+        return v && typeof v === "object" ? v : {};
+    }
+    catch {
+        return {};
+    }
+}
+function lockIsStale(path, l) {
+    let mtime;
+    try {
+        mtime = statSync(path).mtimeMs;
+    }
+    catch {
+        return false;
+    }
+    // Unreadable: being written this instant, or by a process that died doing so.
+    if (typeof l.token !== "string")
+        return Date.now() - mtime > 10_000;
+    if (Date.now() - (typeof l.at === "number" ? l.at : mtime) > LOCK_MAX_AGE_MS)
+        return true;
+    // Another computer's process cannot be asked about.
+    if (l.host !== hostname().toLowerCase())
+        return false;
+    return !pidAlive(l.pid);
+}
+export function pidAlive(pid) {
+    if (typeof pid !== "number" || pid <= 0)
+        return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (e) {
+        return e.code === "EPERM";
+    }
+}
+// ---- a profile's folder (#176) ----
+// Read and removed the same way by the three SDKs and the launcher.
+/** How long a profile is waited for after its browser is asked to close: its last processes
+ *  ending, an antivirus reading a file Windows will not delete meanwhile. */
+export const PROFILE_RELEASE_WAIT_MS = 10_000;
+function sleepSync(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+/** A browser holds `udd`, read as Chromium reads its lock: Windows keeps `lockfile` open
+ *  for reading only; elsewhere `SingletonLock` links to "<host>-<pid>" of a live process here. */
+export function profileInUse(udd) {
+    if (osPlatform() === "win32")
+        return lockfileHeld(join(udd, "lockfile"));
+    let target;
+    try {
+        target = readlinkSync(join(udd, "SingletonLock"));
+    }
+    catch {
+        return false;
+    }
+    const at = target.lastIndexOf("-");
+    const pid = target.slice(at + 1);
+    // A lock another computer wrote names a pid that is not ours to look at.
+    if (at <= 0 || !/^\d+$/.test(pid) || target.slice(0, at) !== hostname())
+        return false;
+    return pidAlive(Number(pid));
+}
+/** An open that shares nothing (libuv's UV_FS_O_EXLOCK) fails with EBUSY while Chromium has it. */
+function lockfileHeld(path) {
+    let fd;
+    try {
+        fd = openSync(path, nodeFs.constants.O_RDONLY | 0x10000000);
+    }
+    catch (e) {
+        return e.code === "EBUSY";
+    }
+    closeSync(fd);
+    return false;
+}
+/** True once no browser holds `udd`; false if one still does after `waitMs`. */
+export async function waitProfileReleased(udd, waitMs) {
+    const until = Date.now() + waitMs;
+    for (let pause = 50; profileInUse(udd); pause = Math.min(pause * 2, 500)) {
+        if (Date.now() >= until)
+            return false;
+        await new Promise((r) => setTimeout(r, pause));
+    }
+    return true;
+}
+function waitProfileReleasedSync(udd, waitMs) {
+    const until = Date.now() + waitMs;
+    for (let pause = 50; profileInUse(udd); pause = Math.min(pause * 2, 500)) {
+        if (Date.now() >= until)
+            return false;
+        sleepSync(pause);
+    }
+    return true;
+}
+/** Held for now, or a folder still listing a file that goes once its last holder closes it. */
+function heldForNow(e) {
+    return e.code === "EBUSY" || e.code === "ENOTEMPTY"
+        || (osPlatform() === "win32" && (e.code === "EPERM" || e.code === "EACCES"));
+}
+/** Removes a profile's folder for good, or throws: a browser still closing on it and files
+ *  Windows holds a moment longer are waited out, never skipped. */
+export function removeProfileDir(dir, waitMs = PROFILE_RELEASE_WAIT_MS, rm = (p) => rmSync(p, { recursive: true, force: true })) {
+    if (!waitProfileReleasedSync(dir, waitMs)) {
+        throw new Error(`the profile at ${dir} is open in a running browser; stop its session first`);
+    }
+    const until = Date.now() + waitMs;
+    for (let pause = 100;; pause = Math.min(pause * 2, 1000)) {
+        let err;
+        try {
+            rm(dir);
+        }
+        catch (e) {
+            err = e;
+            if (!heldForNow(err))
+                throw new Error(`could not delete the profile at ${dir}: ${err.message}`, { cause: err });
+        }
+        if (!lexists(dir))
+            return;
+        if (Date.now() >= until) {
+            throw new Error(`could not delete the profile at ${dir}: ${err?.message ?? "it is still there"}; ` +
+                "close what uses it and try again", { cause: err });
+        }
+        sleepSync(pause);
+    }
+}
+/** Moves the stale lock aside and drops it, unless what moved was a fresh one
+ *  another process took in the meantime: that one is put back. */
+function stealLock(path, seen, token) {
+    const aside = `${path}.stale-${token}`;
+    try {
+        renameSync(path, aside);
+    }
+    catch {
+        return;
+    }
+    const got = readLock(aside);
+    if (got && got.token !== seen.token) {
+        try {
+            linkSync(aside, path);
+        }
+        catch { /* a third one has it */ }
+    }
+    try {
+        unlinkSync(aside);
+    }
+    catch { /* gone */ }
+}
+/** The archive's own table of contents, read from its end without loading the
+ *  rest: entry names and the bytes they unpack to. Throws when there is none. */
+export function zipListing(path) {
+    const fd = openSync(path, "r");
+    try {
+        const size = fstatSync(fd).size;
+        const tailLen = Math.min(size, 22 + 0xffff);
+        const tail = Buffer.alloc(tailLen);
+        readSync(fd, tail, 0, tailLen, size - tailLen);
+        let end = -1;
+        for (let i = tailLen - 22; i >= 0; i--) {
+            if (tail.readUInt32LE(i) === 0x06054b50) {
+                end = i;
+                break;
+            }
+        }
+        if (end < 0)
+            throw new Error("no end of central directory");
+        let count = tail.readUInt16LE(end + 10);
+        let cdSize = tail.readUInt32LE(end + 12);
+        let cdOff = tail.readUInt32LE(end + 16);
+        if (count === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff) {
+            // ZIP64: its locator sits just before the end record.
+            const loc = end - 20;
+            if (loc < 0 || tail.readUInt32LE(loc) !== 0x07064b50)
+                throw new Error("no zip64 locator");
+            const rec = Buffer.alloc(56);
+            readSync(fd, rec, 0, 56, Number(tail.readBigUInt64LE(loc + 8)));
+            if (rec.readUInt32LE(0) !== 0x06064b50)
+                throw new Error("no zip64 end record");
+            count = Number(rec.readBigUInt64LE(32));
+            cdSize = Number(rec.readBigUInt64LE(40));
+            cdOff = Number(rec.readBigUInt64LE(48));
+        }
+        if (cdOff + cdSize > size)
+            throw new Error("central directory past the end of the file");
+        const cd = Buffer.alloc(cdSize);
+        readSync(fd, cd, 0, cdSize, cdOff);
+        const names = [];
+        let unpacked = 0;
+        let p = 0;
+        for (let n = 0; n < count; n++) {
+            if (p + 46 > cd.length || cd.readUInt32LE(p) !== 0x02014b50)
+                throw new Error("damaged central directory");
+            let usize = cd.readUInt32LE(p + 24);
+            const nameLen = cd.readUInt16LE(p + 28);
+            const extraLen = cd.readUInt16LE(p + 30);
+            const commentLen = cd.readUInt16LE(p + 32);
+            names.push(cd.toString("utf8", p + 46, p + 46 + nameLen));
+            if (usize === 0xffffffff) {
+                // The zip64 extra field leads with the real size.
+                for (let e = p + 46 + nameLen; e + 4 <= p + 46 + nameLen + extraLen;) {
+                    const id = cd.readUInt16LE(e);
+                    const len = cd.readUInt16LE(e + 2);
+                    if (id === 0x0001 && len >= 8) {
+                        usize = Number(cd.readBigUInt64LE(e + 4));
+                        break;
+                    }
+                    e += 4 + len;
+                }
+            }
+            unpacked += usize;
+            p += 46 + nameLen + extraLen + commentLen;
+        }
+        return { names, unpacked };
+    }
+    finally {
+        closeSync(fd);
+    }
+}
+function lexists(p) {
+    try {
+        lstatSync(p);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** Delete that is allowed to fail: a staging or backup dir we cannot remove
+ *  (Windows holds files of a running engine open) is clutter, not a reason to
+ *  report an install that already succeeded as failed. */
+function rmQuiet(p) {
+    try {
+        rmSync(p, { recursive: true, force: true });
+    }
+    catch { /* clutter */ }
 }
 /** Extract via /usr/bin/unzip — preserves symlinks and permission
  *  bits that adm-zip silently drops.  Required for any macOS .app

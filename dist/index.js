@@ -1,14 +1,15 @@
 // Top-level façade — bundles the runtime, fingerprint library, and
 // browser launcher. Mirrors the Python `ShardX` class.
 import { chromium } from "patchright";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { Runtime } from "./runtime.js";
+import { Runtime, removeProfileDir } from "./runtime.js";
 import { FingerprintLibrary, Profile } from "./profile.js";
 import { Browser } from "./browser.js";
-import { randomizeHardware, randomizePlatformVersion } from "./randomize.js";
-import { parseProxy, probeUdp } from "./proxy.js";
+import { randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion } from "./randomize.js";
+import { parseProxy, probeProxy, proxyViaTls } from "./proxy.js";
+import { checksProxyRoots } from "./engineCaps.js";
 import { geoCheckVia } from "./geo.js";
 export class ShardX {
     runtime;
@@ -45,19 +46,33 @@ export class ShardX {
     /** Create a new persistent profile from a library template (or a random one
      *  when `template` is omitted), enriched with randomized hardware +
      *  platform_version under a fresh unique id, and frozen to disk. Launch it
-     *  with `launch(profile, { randomize: false })`. */
+     *  with `launch(profile, { randomize: false })`.
+     *
+     *  `refreshRate` is how often the claimed display refreshes, in Hz. No web
+     *  API reports it; a page measures it by timing requestAnimationFrame, so
+     *  leaving it out is not neutral — the engine then claims 60, what most
+     *  machines report, rather than the host's own screen. Frames can only be
+     *  slowed, so a rate above the host's panel runs at the panel's. */
     async createProfile(template, opts = {}) {
         if (opts.checkInstalled ?? !this.runtime.checkManifest()) {
             await this.runtime.install();
         }
         const src = template == null
-            ? await this.randomProfile({ platform: opts.platform })
+            ? await this.randomProfile({ platform: opts.platform, checkInstalled: opts.checkInstalled })
             : this.library.load(template);
         const id = randomUUID().replace(/-/g, "");
         const profile = new Profile(src.config, id); // ctor deep-clones
         // Seed hardware by the new id so the pick is stable across reopens.
         randomizeHardware(profile.config, id);
         randomizePlatformVersion(profile.config);
+        randomizeDeviceClaims(profile.config);
+        if (opts.refreshRate != null) {
+            if (!Number.isInteger(opts.refreshRate) || opts.refreshRate < 24 || opts.refreshRate > 480) {
+                throw new Error(`refreshRate must be an integer 24..480, got ${opts.refreshRate}`);
+            }
+            const cfg = profile.config;
+            cfg.screen = { ...(cfg.screen || {}), refresh_rate: opts.refreshRate };
+        }
         this.saveProfile(profile);
         return profile;
     }
@@ -84,11 +99,12 @@ export class ShardX {
             .map((e) => e.name)
             .sort();
     }
-    /** Delete a saved profile and all its state (cookies, cache, …). */
+    /** Delete a saved profile and all its state (cookies, cache, …). Waits a few seconds
+     *  for a browser still closing on it; throws if it stays. */
     deleteProfile(id) {
-        const d = join(this.runtime.profilesRoot, id);
-        if (existsSync(d))
-            rmSync(d, { recursive: true, force: true });
+        if (!id || id === "." || id === ".." || /[\\/]/.test(id))
+            throw new Error(`invalid profile id '${id}'`);
+        removeProfileDir(join(this.runtime.profilesRoot, id));
     }
     profileJsonPath(id) {
         return join(this.runtime.profilesRoot, id, "profile.json");
@@ -151,7 +167,15 @@ export class ShardX {
             await sess.stop();
             throw new Error("CDP endpoint unavailable — engine failed to expose remote-debugging port");
         }
-        const browser = await chromium.connectOverCDP(sess.cdpUrl);
+        let browser;
+        try {
+            browser = await chromium.connectOverCDP(sess.cdpUrl);
+        }
+        catch (e) {
+            // A browser left running keeps the profile.
+            await sess.stop();
+            throw e;
+        }
         return {
             browser,
             session: sess,
@@ -166,28 +190,43 @@ export class ShardX {
     }
     /**
      * Validate a proxy URL before binding it to a profile. Returns the same
-     * data the launcher uses to decide QUIC + WebRTC policy.
+     * data the launcher uses to decide QUIC + WebRTC policy and TLS to the proxy.
+     * SOCKS5 is asked by UDP_ASSOCIATE, an HTTP proxy by bound UDP, with and
+     * without TLS side by side (`opts.proxyTls` as in a launch).
      */
-    async checkProxy(proxyUrl) {
+    async checkProxy(proxyUrl, opts = {}) {
         const parsed = parseProxy(proxyUrl);
-        const udpMs = parsed.scheme === "socks5" ? await probeUdp(parsed) : null;
-        const geo = await geoCheckVia(parsed);
-        const udpOk = udpMs !== null;
+        const stickyPath = this.runtime.proxyTlsStickyPath;
+        // TLS only for an engine that checks the ShardX proxy roots (an installed one; none counts as older).
+        const engineTls = checksProxyRoots(this.runtime.binaryPath);
+        const { udp: reach, tls, check } = await probeProxy(parsed, opts.proxyTls, 6000, { stickyPath, both: true, engineTls });
+        // The geo request goes the way the launch would: over TLS to the proxy when it would.
+        const geo = await geoCheckVia(tls ? proxyViaTls(parsed, stickyPath) : parsed);
         return {
-            udpMs,
+            udpMs: reach.ms,
+            udpFamilies: reach.families,
+            ...(reach.error ? { udpError: reach.error } : {}),
+            ...(reach.publicAddress ? { udpPublicAddress: reach.publicAddress } : {}),
+            tls: check?.ok ?? false,
+            ...(check?.trust ? { tlsTrust: check.trust } : {}),
+            ...(check?.error ? { tlsError: check.error } : {}),
             geo,
-            wouldEnableQuic: udpOk,
-            wouldSetWebrtc: udpOk ? "auto" : "tcp_only",
+            wouldUseTls: tls,
+            wouldEnableQuic: reach.quic,
+            wouldSetWebrtc: reach.webrtc ? "auto" : "tcp_only",
         };
     }
 }
 export { Runtime, defaultCacheDir, PUB_BASE, CHROMIUM_VERSION, hostSpec } from "./runtime.js";
 export { Profile, FingerprintLibrary, userDataDir, applyEngineVersion } from "./profile.js";
 export { Browser, BrowserSession } from "./browser.js";
-export { parseProxy, probeUdp, proxyToArg } from "./proxy.js";
-export { randomizeHardware, randomizePlatformVersion, MAC_HW_CONFIGS, X86_CORES, MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, LINUX_PLATFORM_VERSIONS, } from "./randomize.js";
+export { parseProxy, probeProxy, probeTls, probeUdp, probeUdpReach, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach } from "./proxy.js";
+export { checksProxyRoots, PROXY_TLS_MARKER } from "./engineCaps.js";
+export { EMBEDDED_ROOTS, PROXY_TLS_ROOTS_ENV, ProxyTlsError, connectProxyTls, readProxyTlsSticky, secureProxySocket, } from "./proxyTls.js";
+export { randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion, settlePlatformVersion, MAC_HW_CONFIGS, X86_CORES, MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, LINUX_PLATFORM_VERSIONS, } from "./randomize.js";
 export { hostLogicalCores, hostRamGb, hostRamBucketGb, hostScreenSize, } from "./host.js";
 export { applyScreenStrategy, defaultScreenModeFor } from "./screen.js";
 export { geoCheckVia } from "./geo.js";
 export { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
+export { Motion } from "./motion.js";
 //# sourceMappingURL=index.js.map

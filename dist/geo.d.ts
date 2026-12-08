@@ -1,4 +1,11 @@
+import { ProxyAgent } from "undici";
 import type { ParsedProxy } from "./proxy.js";
+/**
+ * undici through an https proxy: the connection to the proxy is ours (connectProxyTls: the
+ * same check as the TLS probe, no SNI for an IP), the sites behind it go through undici's own
+ * TLS with the public roots. undici's `proxyTls` would send the proxy's IP as SNI.
+ */
+export declare function tlsProxyAgent(p: ParsedProxy, timeoutMs?: number): ProxyAgent;
 export type GeoProvider = "ip-api.com" | "ipapi.co" | "ipwho.is";
 export interface GeoInfo {
     ip: string;

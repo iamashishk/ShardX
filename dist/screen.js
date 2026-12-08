@@ -7,24 +7,68 @@
 //   "use_host"    — Win/Linux default. Overwrite screen/window with the
 //                   host display, subtract a taskbar inset for avail_h.
 //
-// All modes leave DPR / color_depth / orientation / etc. untouched.
+// All modes leave DPR / color_depth / orientation / etc. untouched, and in
+// every mode a window bigger than its screen is fitted (fitWindowToScreen).
 import { platform as osPlatform } from "node:os";
 import { hostScreenSize } from "./host.js";
+import { configClaimsMobile } from "./profile.js";
 export function applyScreenStrategy(cfg, mode) {
-    if (mode === "profile")
+    // A phone keeps the handset's screen in every mode, as in the launcher (#131).
+    if (configClaimsMobile(cfg))
         return;
-    const host = hostScreenSize();
-    if (!host)
-        return;
-    const [hw, hh] = host;
-    if (mode === "cap_to_host")
-        capToHost(cfg, hw, hh);
-    else if (mode === "use_host")
-        useHost(cfg, hw, hh);
+    const host = mode === "profile" ? null : hostScreenSize();
+    if (host) {
+        const [hw, hh] = host;
+        if (mode === "cap_to_host")
+            capToHost(cfg, hw, hh);
+        else if (mode === "use_host")
+            useHost(cfg, hw, hh);
+    }
+    fitWindowToScreen(cfg);
 }
 function asInt(v) {
     const n = typeof v === "number" ? v : Number(v);
     return Number.isFinite(n) ? Math.floor(n) : 0;
+}
+/** A window bigger than its screen's work area shrinks to fit (#215), as the launcher's
+ *  `fit_window_to_screen`: outer within avail, inner within outer, the browser's chrome kept. */
+export function fitWindowToScreen(cfg) {
+    if (configClaimsMobile(cfg))
+        return false;
+    const scr = cfg["screen"];
+    const win = cfg["window"];
+    if (!scr || typeof scr !== "object" || !win || typeof win !== "object")
+        return false;
+    const w = asInt(scr["width"]);
+    const h = asInt(scr["height"]);
+    const ow = asInt(win["outer_width"]);
+    const oh = asInt(win["outer_height"]);
+    if (w <= 0 || h <= 0 || ow <= 0 || oh <= 0)
+        return false;
+    const aw = Math.min(asInt(scr["avail_width"]) > 0 ? asInt(scr["avail_width"]) : w, w);
+    const ah = Math.min(asInt(scr["avail_height"]) > 0 ? asInt(scr["avail_height"]) : h, h);
+    const iw = asInt(win["inner_width"]);
+    const ih = asInt(win["inner_height"]);
+    // A side that does not fit takes the size the launcher derives for it.
+    const fitOw = Math.min(ow, aw);
+    const fitOh = oh > ah ? Math.max(ah - 1, 1) : oh;
+    const inner = (i, outer, fitted) => {
+        if (i <= 0)
+            return i;
+        const shrunk = fitted < outer ? fitted - Math.max(outer - i, 0) : i;
+        return Math.min(Math.max(shrunk, 1), fitted);
+    };
+    const fitIw = inner(iw, ow, fitOw);
+    const fitIh = inner(ih, oh, fitOh);
+    if (fitOw === ow && fitOh === oh && fitIw === iw && fitIh === ih)
+        return false;
+    win["outer_width"] = fitOw;
+    win["outer_height"] = fitOh;
+    if (iw > 0)
+        win["inner_width"] = fitIw;
+    if (ih > 0)
+        win["inner_height"] = fitIh;
+    return true;
 }
 function capToHost(cfg, hw, hh) {
     const scr = cfg["screen"];
@@ -71,8 +115,11 @@ function useHost(cfg, hw, hh) {
     win["inner_width"] = availW;
     win["inner_height"] = Math.max(1, availH - 88);
 }
-/** Map `navigator.platform` → the launcher's default screen mode. */
-export function defaultScreenModeFor(platform) {
+/** Map `navigator.platform` → the launcher's default screen mode. A phone is "profile"
+ *  whatever its platform says: an imported one can say plain "Linux". */
+export function defaultScreenModeFor(platform, mobile = false) {
+    if (mobile)
+        return "profile";
     if (platform === "macOS")
         return "cap_to_host";
     if (platform === "Windows" || platform === "Linux")
